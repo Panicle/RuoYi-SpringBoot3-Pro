@@ -34,13 +34,25 @@ public class ChatReply implements Serializable {
     /** LLM 是否已配置（false=降级模式，reply 为友好提示） */
     private Boolean configured;
 
+    /** 当前记账草稿（本轮工具写入时非空，前端展示「当前草稿」） */
+    private com.ruoyi.biz.domain.vo.ExpenseDraft draft;
+
+    /** 待补字段（projectId/amount/category），字段未齐时返回 */
+    private java.util.List<String> missingFields;
+
     /** 构造降级回复（LLM 未配置，任务卡 D8：友好提示而非 500 堆栈） */
     public static ChatReply degraded(String message) {
-        return new ChatReply(message, null, null, false);
+        return new ChatReply(message, null, null, false, null, null);
     }
 
     /** 构造正常回复 */
     public static ChatReply ok(String reply, java.util.List<String> toolCalls, ConfirmCard confirmCard) {
-        return new ChatReply(reply, toolCalls, confirmCard, true);
+        return new ChatReply(reply, toolCalls, confirmCard, true, null, null);
+    }
+
+    /** 构造正常回复（带本轮草稿与待补字段） */
+    public static ChatReply ok(String reply, java.util.List<String> toolCalls, ConfirmCard confirmCard,
+                               com.ruoyi.biz.domain.vo.ExpenseDraft draft, java.util.List<String> missingFields) {
+        return new ChatReply(reply, toolCalls, confirmCard, true, draft, missingFields);
     }
 }

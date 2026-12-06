@@ -2,6 +2,7 @@ package com.ruoyi.biz.service;
 
 import com.ruoyi.biz.domain.Alert;
 import com.ruoyi.biz.domain.Expense;
+import com.ruoyi.biz.domain.vo.ExpensePage;
 
 import java.math.BigDecimal;
 import java.util.Date;
@@ -27,6 +28,17 @@ public interface IExpenseService {
     List<Expense> selectExpenseList(Expense query);
 
     /**
+     * 对话费用明细分页查询：复用列表的角色分支与筛选口径，汇总（条数/入账金额合计）
+     * 由数据库按同一范围计算，明细只返回当前页。
+     *
+     * @param query    筛选条件（projectId/category/status/日期区间，日期区间放 params）
+     * @param page     页码（从 1 开始，小于 1 按 1 处理）
+     * @param pageSize 每页条数（最多 20 条）
+     * @return 分页结果（含跨页汇总）
+     */
+    ExpensePage queryExpensePage(Expense query, int page, int pageSize);
+
+    /**
      * 查询流水详情（过 scoped 闸门）
      */
     Expense selectExpenseById(Long expenseId);
@@ -46,6 +58,20 @@ public interface IExpenseService {
      * @return 落库后的流水（金额/科目变更时为新单；否则为更新后的原单）
      */
     Expense updateExpense(Expense expense, String operName);
+
+    /**
+     * 按原单版本改金额（对话改账）：加载原单 → 数据范围闸门 → 状态与 expectedVersion 校验
+     * → 归一金额且不得与原金额相同 → 复用金额变更逻辑（作废原单 + 新增新单 + 预算净变化）。
+     *
+     * <p>原单在预览后被修改/作废时拒绝；新单的科目、日期、税率、凭证、说明均取自同一次读取的原单。
+     * 作废原单的乐观锁更新使用已核对的版本。</p>
+     *
+     * @param expenseId       原流水编号
+     * @param expectedVersion 预览时的原单版本号
+     * @param amount          新金额（2 位小数 HALF_UP）
+     * @return 落库后的新流水
+     */
+    Expense updateExpenseAmount(Long expenseId, Integer expectedVersion, BigDecimal amount, String operName);
 
     /**
      * 作废（§4.2）：原单 status 必须为 NORMAL；status→VOID；同事务回冲 used_amount/balance（乐观锁）、

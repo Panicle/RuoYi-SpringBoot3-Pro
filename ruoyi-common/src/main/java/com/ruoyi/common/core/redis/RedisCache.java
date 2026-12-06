@@ -108,6 +108,64 @@ public class RedisCache
         return operation.get(key);
     }
 
+    /** 原子领取一次性值；Lua 兼容 Redis 6.2 以前的部署。 */
+    public <T> T getAndDeleteCacheObject(final String key)
+    {
+        var script = new org.springframework.data.redis.core.script.DefaultRedisScript<String>(
+                "local value = redis.call('GET', KEYS[1]); if value then redis.call('DEL', KEYS[1]); end; return value",
+                String.class);
+        return (T) redisTemplate.execute(script, java.util.Collections.singletonList(key));
+    }
+
+    /**
+     * 原子比较并领取：仅当当前值仍等于 expected 时删除并返回该值，否则返回 null。
+     * 用于「同一份状态只被一个操作领取」，避免先比较版本、再分别领取的竞态。
+     */
+    public <T> T getAndDeleteIfEquals(final String key, final T expected)
+    {
+        var script = new org.springframework.data.redis.core.script.DefaultRedisScript<String>(
+                "local value = redis.call('GET', KEYS[1]);"
+                        + " if value and value == ARGV[1] then redis.call('DEL', KEYS[1]); return value; end;"
+                        + " return nil",
+                String.class);
+        return (T) redisTemplate.execute(script, java.util.Collections.singletonList(key), expected);
+    }
+
+    /**
+     * 原子比较并写入：仅当当前值等于 expected 时写入 value 并设置过期时间。
+     * 仅当 key 不存在时写入请用 {@link #setIfAbsent}。
+     *
+     * @return true=写入成功；false=当前值已被其他操作改动
+     */
+    public <T> boolean setIfEquals(final String key, final T expected, final T value,
+                                   final Integer timeout, final TimeUnit timeUnit)
+    {
+        if (expected == null)
+        {
+            throw new IllegalArgumentException("expected 不能为空；仅当 key 不存在时写入请用 setIfAbsent");
+        }
+        var script = new org.springframework.data.redis.core.script.DefaultRedisScript<Long>(
+                "local current = redis.call('GET', KEYS[1]);"
+                        + " if current and current == ARGV[1] then"
+                        + "   redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]); return 1; end;"
+                        + " return 0",
+                Long.class);
+        Long written = (Long) redisTemplate.execute(script, java.util.Collections.singletonList(key),
+                expected, value, (int) timeUnit.toMillis(timeout));
+        return written != null && written == 1L;
+    }
+
+    /**
+     * 原子「仅当不存在时写入」并设置过期时间。
+     *
+     * @return true=写入成功；false=key 已存在
+     */
+    public <T> boolean setIfAbsent(final String key, final T value, final Integer timeout, final TimeUnit timeUnit)
+    {
+        Boolean written = redisTemplate.opsForValue().setIfAbsent(key, value, timeout, timeUnit);
+        return Boolean.TRUE.equals(written);
+    }
+
     /**
      * 删除单个对象
      *

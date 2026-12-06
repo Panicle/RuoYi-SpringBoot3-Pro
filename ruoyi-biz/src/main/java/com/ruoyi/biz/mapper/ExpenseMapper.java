@@ -2,6 +2,7 @@ package com.ruoyi.biz.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.ruoyi.biz.domain.Expense;
+import com.ruoyi.biz.domain.vo.ExpenseSummary;
 import com.ruoyi.common.annotation.DataScope;
 import org.apache.ibatis.annotations.Param;
 
@@ -39,6 +40,28 @@ public interface ExpenseMapper extends BaseMapper<Expense> {
      * 查询流水详情（JOIN project 带 projectNo/projectName；不带数据范围，Service 走闸门）
      */
     Expense selectExpenseById(@Param("expenseId") Long expenseId);
+
+    /**
+     * 分页列表（与 selectExpenseList 共用筛选口径与 @DataScope 通道；offset/limit 放 params）
+     */
+    @DataScope(deptAlias = "d", userAlias = "u")
+    List<Expense> selectExpensePage(Expense query);
+
+    /**
+     * 分页列表（researcher 专用：仅本人相关课题）
+     */
+    List<Expense> selectExpensePageForResearcher(Expense query);
+
+    /**
+     * 汇总（与 selectExpenseList 共用筛选口径与 @DataScope 通道）
+     */
+    @DataScope(deptAlias = "d", userAlias = "u")
+    ExpenseSummary selectExpenseSummary(Expense query);
+
+    /**
+     * 汇总（researcher 专用：仅本人相关课题）
+     */
+    ExpenseSummary selectExpenseSummaryForResearcher(Expense query);
 
     /**
      * 按课题逻辑删除全部有效流水（删课题时级联调用，任务卡 §九）

@@ -85,4 +85,15 @@ public class ChatSessionService {
             log.warn("会话上下文写入失败，userId={}: {}", userId, e.getMessage());
         }
     }
+
+    /**
+     * 清空当前用户会话历史（关闭或清空会话时调用）。
+     * 调用方需同时清空记账草稿，使旧确认卡失效。
+     */
+    public void clearHistory(Long userId) {
+        if (userId == null) {
+            return;
+        }
+        redisCache.deleteObject(sessionKey(userId));
+    }
 }

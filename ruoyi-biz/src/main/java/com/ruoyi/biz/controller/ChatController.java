@@ -10,6 +10,7 @@ import com.ruoyi.common.utils.SecurityUtils;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -55,6 +56,17 @@ public class ChatController extends BaseController {
     @GetMapping("/session")
     public AjaxResult session() {
         return success(chatSessionService.getHistory(SecurityUtils.getUserId()));
+    }
+
+    /**
+     * 9.1 清空会话：同时作废当前记账草稿与确认卡，旧卡确认将被拒绝。
+     */
+    @DeleteMapping("/session")
+    public AjaxResult clearSession() {
+        Long userId = SecurityUtils.getUserId();
+        chatSessionService.clearHistory(userId);
+        chatConfirmService.clearDraft(userId);
+        return success("会话已清空，未确认的记账草稿与确认卡已失效");
     }
 
     /**

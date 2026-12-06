@@ -38,4 +38,13 @@ public class ConfirmCard implements Serializable {
 
     /** 创建人用户名（服务端回填，审计用） */
     private String createBy;
+
+    /** 草稿ID（任务三：确认卡绑定草稿版本，旧卡随草稿更新失效） */
+    private String draftId;
+
+    /** 草稿版本号（确认时必须与 Redis 中当前版本一致） */
+    private Integer revision;
+
+    /** 待补字段（字段未齐时返回，前端据此追问） */
+    private java.util.List<String> missingFields;
 }

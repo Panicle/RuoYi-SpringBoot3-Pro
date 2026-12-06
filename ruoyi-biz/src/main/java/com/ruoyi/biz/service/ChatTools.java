@@ -3,6 +3,7 @@ package com.ruoyi.biz.service;
 import com.ruoyi.biz.domain.Approval;
 import com.ruoyi.biz.domain.Contract;
 import com.ruoyi.biz.domain.CooperativeUnit;
+import com.ruoyi.biz.domain.Expense;
 import com.ruoyi.biz.domain.Honor;
 import com.ruoyi.biz.domain.Notification;
 import com.ruoyi.biz.domain.Project;
@@ -10,8 +11,12 @@ import com.ruoyi.biz.domain.ProjectMember;
 import com.ruoyi.biz.domain.RdWorktimeMonthly;
 import com.ruoyi.biz.domain.UserProfile;
 import com.ruoyi.biz.domain.vo.ConfirmCard;
+import com.ruoyi.biz.domain.vo.DraftResult;
+import com.ruoyi.biz.domain.vo.ExpenseDraft;
+import com.ruoyi.biz.domain.vo.ExpensePage;
 import com.ruoyi.common.exception.ServiceException;
 import com.ruoyi.common.utils.SecurityUtils;
+import com.ruoyi.framework.web.service.PermissionService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.annotation.Tool;
@@ -19,6 +24,11 @@ import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.YearMonth;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -51,8 +61,10 @@ public class ChatTools {
     private final IContractService contractService;
     private final IHonorService honorService;
     private final ICooperativeUnitService cooperativeUnitService;
+    private final IExpenseService expenseService;
     private final ChatConfirmService chatConfirmService;
     private final ChatReportService chatReportService;
+    private final PermissionService permissionService;
 
     // ========================================================
     //  查询工具
@@ -69,19 +81,7 @@ public class ChatTools {
             return "请提供课题名称或编号关键词";
         }
         String kw = keyword.trim();
-        List<Project> list = new ArrayList<>();
-        // 先按编号精确匹配
-        Project byNo = new Project();
-        byNo.setProjectNo(kw);
-        list.addAll(projectService.selectProjectList(byNo));
-        // 再按名称模糊匹配
-        Project byName = new Project();
-        byName.setProjectName(kw);
-        for (Project p : projectService.selectProjectList(byName)) {
-            if (!containsId(list, p.getProjectId())) {
-                list.add(p);
-            }
-        }
+        List<Project> list = searchProjects(kw);
         if (list.isEmpty()) {
             return "未找到课题[" + kw + "]";
         }
@@ -152,6 +152,123 @@ public class ChatTools {
         } catch (ServiceException e) {
             return "无权查看该课题或课题不存在";
         }
+    }
+
+    /**
+     * 查询课题费用明细（任务二）：复用费用列表的数据范围、筛选口径与 SQL 条件，
+     * 汇总按同一范围在数据库计算，每页固定最多 20 条。
+     *
+     * <p>课题定位二选一：projectId 直接过 scoped 闸门；只给名称/编号时走已授权的
+     * {@link IProjectService#selectProjectList} 查询，命中多个（含同名课题）时要求用户选择，
+     * 不擅自取第一条。</p>
+     */
+    @Tool(description = "按课题查询费用明细与合计（分页，每页最多 20 条）。参数 projectId=课题ID（优先）；"
+            + "也可用 projectKeyword=课题名称或编号（二者至少给一个）。month=月份 YYYY-MM，省略取本月；"
+            + "category=预算科目（如 MATERIAL/材料费，可省略）；status=NORMAL/VOID 或 正常/已作废（可省略）；"
+            + "page=页码，从 1 开始（可省略）。返回筛选条件、总条数、实际入账金额合计（不含已作废）和当前页明细"
+            + "（记录编号/科目/日期/金额/状态）；状态省略时明细包含已作废历史流水。")
+    public String queryExpenses(
+            @ToolParam(required = false, description = "课题ID，优先使用") Long projectId,
+            @ToolParam(required = false, description = "月份 YYYY-MM，省略取本月") String month,
+            @ToolParam(required = false, description = "预算科目编码或名称，可省略") String category,
+            @ToolParam(required = false, description = "流水状态 NORMAL/VOID 或 正常/已作废，可省略") String status,
+            @ToolParam(required = false, description = "页码，从 1 开始，可省略") Integer page,
+            @ToolParam(required = false, description = "课题名称或编号关键词，projectId 为空时使用") String projectKeyword) {
+        // 0. 权限：对话入口只校验 biz:alert:notify，费用查询必须再校验 biz:expense:list
+        if (permissionService == null || !permissionService.hasPermi("biz:expense:list")) {
+            return "无权查询费用明细";
+        }
+        // 1. 月份：省略取当前业务时区本月，并在结果中回显
+        YearMonth ym;
+        if (month == null || month.trim().isEmpty()) {
+            ym = YearMonth.now(ZoneId.systemDefault());
+        } else {
+            try {
+                ym = YearMonth.parse(month.trim(), DateTimeFormatter.ofPattern("uuuu-MM"));
+            } catch (DateTimeParseException e) {
+                return "月份格式应为 YYYY-MM，例如 " + YearMonth.now(ZoneId.systemDefault()) + "，请重新提供";
+            }
+        }
+
+        // 2. 课题：ID 直接过闸门；关键词查询命中多个同名课题时要求用户选择
+        Project project;
+        try {
+            if (projectId != null) {
+                project = projectService.selectProjectById(projectId);
+            } else if (projectKeyword != null && !projectKeyword.trim().isEmpty()) {
+                List<Project> matches = searchProjects(projectKeyword.trim());
+                if (matches.isEmpty()) {
+                    return "未找到课题[" + projectKeyword.trim() + "]，请确认课题名称或编号";
+                }
+                if (matches.size() > 1) {
+                    StringBuilder sb = new StringBuilder("找到 " + matches.size()
+                            + " 个匹配课题，请选择要查询费用的具体课题（同名课题不会自动选择）：");
+                    int n = 0;
+                    for (Project p : matches) {
+                        if (n++ >= MAX_ROWS) {
+                            break;
+                        }
+                        sb.append("\n").append(n).append(". ID ").append(p.getProjectId())
+                          .append(" | ").append(safe(p.getProjectNo()))
+                          .append(" | ").append(safe(p.getProjectName()))
+                          .append(" | 组长：").append(safe(p.getLeaderName()));
+                    }
+                    return sb.toString();
+                }
+                project = matches.get(0);
+            } else {
+                return "请提供课题ID或课题名称（同名课题请提供具体课题ID）";
+            }
+        } catch (ServiceException e) {
+            return "无权查看该课题或课题不存在";
+        }
+
+        // 3. 复用费用列表筛选口径：科目/状态/月区间（params.beginExpenseDate/endExpenseDate）
+        Expense query = new Expense();
+        query.setProjectId(project.getProjectId());
+        String categoryCode = resolveCategory(category);
+        String statusCode = resolveStatus(status);
+        query.setCategory(categoryCode);
+        query.setStatus(statusCode);
+        LocalDate from = ym.atDay(1);
+        LocalDate to = ym.atEndOfMonth();
+        query.getParams().put("beginExpenseDate", from.toString());
+        query.getParams().put("endExpenseDate", to.toString());
+
+        int safePage = page == null || page < 1 ? 1 : page;
+        ExpensePage result = expenseService.queryExpensePage(query, safePage, 20);
+
+        // 4. 组装对话结果（只含记录编号/科目/日期/金额/状态）
+        String categoryLabel = categoryCode == null ? "全部" : labelOrRaw("budget_category", categoryCode);
+        String statusLabel = statusCode == null ? "全部" : labelOrRaw("expense_status", statusCode);
+        StringBuilder sb = new StringBuilder("费用明细：课题[")
+                .append(safe(project.getProjectNo())).append(" ").append(safe(project.getProjectName())).append("]")
+                .append(" | 月份：").append(ym)
+                .append(" | 科目：").append(categoryLabel)
+                .append(" | 状态：").append(statusLabel)
+                .append(" | 第").append(result.getPage()).append("/").append(result.getPages()).append("页")
+                .append(" | 共").append(result.getTotal()).append("条")
+                .append("，入账合计").append(val(result.getAmountTotal())).append("元（不含已作废）");
+        List<Expense> rows = result.getRows();
+        if (rows == null || rows.isEmpty()) {
+            sb.append("\n本页无费用记录");
+            return sb.toString();
+        }
+        int index = (result.getPage() - 1) * result.getPageSize();
+        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd");
+        for (Expense e : rows) {
+            index++;
+            sb.append("\n").append(index).append(". 编号").append(e.getExpenseId())
+              .append(" | ").append(labelOrRaw("budget_category", e.getCategory()))
+              .append(" | ").append(e.getExpenseDate() == null ? "-" : sdf.format(e.getExpenseDate()))
+              .append(" | ").append(val(e.getAmount()))
+              .append(" | ").append(labelOrRaw("expense_status", e.getStatus()));
+        }
+        if (result.getPage() < result.getPages()) {
+            sb.append("\n…（还有 ").append(result.getTotal() - (long) result.getPage() * result.getPageSize())
+              .append(" 条，可翻页或缩小筛选范围）");
+        }
+        return sb.toString();
     }
 
     /**
@@ -424,35 +541,112 @@ public class ChatTools {
      * 用户 POST /biz/chat/confirm approved=true 才真正调 ExpenseService 记账。
      * 参数（projectId/amount/category）从 LLM 输出解析并原样回显。
      */
-    @Tool(description = "为课题记账（经费支出）：参数 projectId=课题ID、amount=金额（元）、"
-            + "category=预算科目（budget_category 字典，如 设备费/材料费/差旅费/测试化验加工费 等）。"
-            + "本操作先生成确认卡片供用户确认，确认后才真正记账，请提示用户确认。")
+    @Tool(description = "为课题记账（经费支出），支持跨轮补全与修改：参数 projectId=课题ID、amount=金额（元）、"
+            + "category=预算科目（budget_category 字典，如 设备费/材料费/差旅费 等）、expenseDate=费用日期 yyyy-MM-dd（可省略，默认当天）。"
+            + "本工具只更新记账草稿：字段未齐（如缺科目）时返回待补字段并追问，不生成确认卡；"
+            + "字段齐备时生成新版本确认卡，之前的确认卡立即失效。重复调用可修改金额/科目/日期。"
+            + "用户点击确认卡后才真正记账，请提示用户确认。")
     public String createExpense(
-            @ToolParam(description = "课题ID") Long projectId,
-            @ToolParam(description = "记账金额（元，数字）") String amount,
-            @ToolParam(description = "预算科目（budget_category 字典）") String category,
+            @ToolParam(required = false, description = "课题ID") Long projectId,
+            @ToolParam(required = false, description = "记账金额（元，数字）") String amount,
+            @ToolParam(required = false, description = "预算科目（budget_category 字典）") String category,
+            @ToolParam(required = false, description = "费用发生日期 yyyy-MM-dd，可省略，默认当天") String expenseDate,
             ToolContext toolContext) {
         try {
-            BigDecimal amt = parseAmount(amount);
-            if (projectId == null) {
-                return "记账失败：课题ID不能为空，请提供要记账的课题ID";
+            // 对话入口只校验 biz:alert:notify，记账必须再校验 biz:expense:add（与确认执行一致）
+            if (permissionService == null || !permissionService.hasPermi("biz:expense:add")) {
+                return "记账失败：当前账号没有记账权限";
             }
-            if (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0) {
+            BigDecimal amt = parseAmount(amount);
+            if (amount != null && !amount.trim().isEmpty() && (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0)) {
                 return "记账失败：金额必须为大于 0 的数字";
             }
-            if (category == null || category.trim().isEmpty()) {
-                return "记账失败：预算科目不能为空，请提供 budget_category 字典内的科目";
+            String categoryCode = resolveCategory(category);
+            DraftResult result = chatConfirmService.updateDraft(SecurityUtils.getUserId(), SecurityUtils.getUsername(),
+                    projectId, amt, categoryCode, expenseDate);
+            ExpenseDraft draft = result.getDraft();
+            String current = "当前草稿：课题[" + safe(draft.getProjectNo()) + " " + safe(draft.getProjectName()) + "]"
+                    + " | 金额：" + safe(draft.getAmount())
+                    + " | 科目：" + (draft.getCategory() == null ? "未填" : labelOrRaw("budget_category", draft.getCategory()))
+                    + " | 日期：" + safe(draft.getExpenseDate());
+            if (result.getCard() == null) {
+                DraftResult[] draftHolder = readDraftHolder(toolContext);
+                if (draftHolder != null) {
+                    draftHolder[0] = result;
+                }
+                return "还缺：" + missingLabels(result.getMissing()) + "，请补充后再确认。" + current;
             }
             ConfirmCard[] holder = readHolder(toolContext);
-            ConfirmCard card = chatConfirmService.createExpenseCard(projectId, amt, category.trim(),
-                    SecurityUtils.getUserId(), SecurityUtils.getUsername());
             if (holder != null) {
-                holder[0] = card;
+                holder[0] = result.getCard();
             }
-            return "已生成记账确认卡片：" + card.getSummary() + "。请用户点击确认后执行记账。";
+            DraftResult[] draftHolder = readDraftHolder(toolContext);
+            if (draftHolder != null) {
+                draftHolder[0] = result;
+            }
+            return "已生成记账确认卡片（版本 " + result.getCard().getRevision() + "）：" + result.getCard().getSummary()
+                    + "。请用户点击确认后执行记账；如需修改金额/科目/日期，请再次调用本工具，旧确认卡会失效。";
         } catch (ServiceException e) {
             return "记账失败：" + e.getMessage();
         }
+    }
+
+    /**
+     * 按流水编号改金额（写操作，需确认）：只更新改账草稿并生成确认卡，
+     * 用户确认后由费用服务在同一事务中作废原单、生成新单并更新预算。
+     */
+    @Tool(description = "按流水编号修改一笔费用的金额（改账草稿，需用户确认）：参数 expenseId=费用流水编号、"
+            + "amount=新金额（元）。只生成改账预览与确认卡，不会直接改账；确认后原单作废并生成一笔新流水。"
+            + "如需再改金额，请再次调用本工具，旧确认卡会失效。")
+    public String updateExpenseAmount(
+            @ToolParam(required = false, description = "费用流水编号") Long expenseId,
+            @ToolParam(required = false, description = "新金额（元，数字）") String amount,
+            ToolContext toolContext) {
+        try {
+            if (expenseId == null) {
+                return "还缺：流水编号，请先查询费用明细拿到要修改的流水编号";
+            }
+            if (amount == null || amount.trim().isEmpty()) {
+                return "还缺：新金额，请告诉我要改成多少元";
+            }
+            if (permissionService == null || !permissionService.hasPermi("biz:expense:add")) {
+                return "改账失败：当前账号没有记账权限";
+            }
+            BigDecimal amt = parseAmount(amount);
+            if (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0) {
+                return "改账失败：金额必须为大于 0 的数字";
+            }
+            DraftResult result = chatConfirmService.updateAmountDraft(SecurityUtils.getUserId(),
+                    SecurityUtils.getUsername(), expenseId, amt);
+            ConfirmCard[] holder = readHolder(toolContext);
+            if (holder != null) {
+                holder[0] = result.getCard();
+            }
+            DraftResult[] draftHolder = readDraftHolder(toolContext);
+            if (draftHolder != null) {
+                draftHolder[0] = result;
+            }
+            return "已生成改账确认卡片（版本 " + result.getCard().getRevision() + "）："
+                    + result.getCard().getSummary() + "。请用户点击确认；如需再改金额，请再次调用本工具，旧卡会失效。";
+        } catch (ServiceException e) {
+            return "改账失败：" + e.getMessage();
+        }
+    }
+
+    /** 待补字段的中文提示 */
+    private static String missingLabels(List<String> missing) {        if (missing == null || missing.isEmpty()) {
+            return "无";
+        }
+        List<String> labels = new ArrayList<>();
+        for (String field : missing) {
+            switch (field) {
+                case "projectId" -> labels.add("课题");
+                case "amount" -> labels.add("金额");
+                case "category" -> labels.add("预算科目");
+                default -> labels.add(field);
+            }
+        }
+        return String.join("、", labels);
     }
 
     // ========================================================
@@ -466,6 +660,101 @@ public class ChatTools {
         }
         Object holder = toolContext.getContext().get(ChatConfirmService.TOOL_CONTEXT_HOLDER_KEY);
         return holder instanceof ConfirmCard[] ? (ConfirmCard[]) holder : null;
+    }
+
+    /** 从 ToolContext 读取草稿持有器（DraftResult[]，ChatService 注入） */
+    private DraftResult[] readDraftHolder(ToolContext toolContext) {
+        if (toolContext == null || toolContext.getContext() == null) {
+            return null;
+        }
+        Object holder = toolContext.getContext().get(ChatConfirmService.TOOL_CONTEXT_DRAFT_KEY);
+        return holder instanceof DraftResult[] ? (DraftResult[]) holder : null;
+    }
+
+    /**
+     * 已授权的课题关键词查询：纯数字先按课题ID精确匹配，再按编号精确匹配，最后按名称模糊匹配并去重。
+     * 查询走 {@link IProjectService#selectProjectList}/{@link IProjectService#selectProjectById}，
+     * 天然受当前用户数据范围约束。
+     */
+    private List<Project> searchProjects(String keyword) {
+        List<Project> list = new ArrayList<>();
+        if (keyword.matches("\\d{1,18}")) {
+            try {
+                Project byId = projectService.selectProjectById(Long.valueOf(keyword));
+                if (byId != null) {
+                    list.add(byId);
+                }
+            } catch (ServiceException ignored) {
+                // 不在数据范围内：继续按编号/名称查询，最终统一返回未找到
+            }
+        }
+        Project byNo = new Project();
+        byNo.setProjectNo(keyword);
+        for (Project p : projectService.selectProjectList(byNo)) {
+            if (!containsId(list, p.getProjectId())) {
+                list.add(p);
+            }
+        }
+        Project byName = new Project();
+        byName.setProjectName(keyword);
+        for (Project p : projectService.selectProjectList(byName)) {
+            if (!containsId(list, p.getProjectId())) {
+                list.add(p);
+            }
+        }
+        return list;
+    }
+
+    /** 科目入参归一：已是字典值则原样，名称则翻译为字典值，未知值保留（查询自然为空） */
+    private static String resolveCategory(String category) {
+        if (category == null || category.trim().isEmpty()) {
+            return null;
+        }
+        String raw = category.trim();
+        if ("全部".equals(raw) || "ALL".equalsIgnoreCase(raw)) {
+            return null;
+        }
+        String code = null;
+        try {
+            code = com.ruoyi.common.utils.DictUtils.getDictValue("budget_category", raw);
+        } catch (RuntimeException ignored) {
+            // 字典缓存未初始化时按原值兜底（查询自然为空，不把工具调用打挂）
+        }
+        if (code != null && !code.isEmpty()) {
+            return code;
+        }
+        return raw.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    /** 状态入参归一：中文/英文 → NORMAL/VOID；全部 → null */
+    private static String resolveStatus(String status) {
+        if (status == null || status.trim().isEmpty()) {
+            return null;
+        }
+        String raw = status.trim();
+        if ("全部".equals(raw) || "ALL".equalsIgnoreCase(raw)) {
+            return null;
+        }
+        if ("正常".equals(raw)) {
+            return "NORMAL";
+        }
+        if ("已作废".equals(raw) || "作废".equals(raw)) {
+            return "VOID";
+        }
+        return raw.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    /** 字典翻译兜底：缓存未命中或未初始化时返回原值，避免详情字段变成空串 */
+    private static String labelOrRaw(String dictType, String value) {
+        if (value == null) {
+            return "-";
+        }
+        try {
+            String label = com.ruoyi.common.utils.DictUtils.getDictLabel(dictType, value);
+            return label == null || label.isEmpty() ? value : label;
+        } catch (RuntimeException ignored) {
+            return value;
+        }
     }
 
     /** 解析 LLM 输出的金额字符串（容忍"1,200元"/"1200.5"等），解析失败返回 null */

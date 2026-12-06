@@ -22,6 +22,14 @@
         <result property="remark"      column="remark"       />
         <result property="projectNo"   column="project_no"   />
         <result property="projectName" column="project_name" />
+        <result property="contractId"  column="contract_id"  />
+        <result property="contractNo"  column="contract_no"  />
+    </resultMap>
+
+    <!-- 对话费用查询汇总（与列表同筛选口径） -->
+    <resultMap type="com.ruoyi.biz.domain.vo.ExpenseSummary" id="ExpenseSummaryResult">
+        <result property="totalCount"  column="total_count"  />
+        <result property="amountTotal" column="amount_total" />
     </resultMap>
 
     <!-- 数据范围联接（@DataScope deptAlias=d / userAlias=u）：
@@ -30,6 +38,7 @@
         select e.expense_id, e.project_id, e.split_id, e.amount, e.tax_rate, e.expense_date,
                e.category, e.status, e.voucher_url, e.description, e.version, e.del_flag,
                e.create_by, e.create_time, e.update_by, e.update_time, e.remark,
+               e.contract_id, e.contract_no,
                p.project_no, p.project_name
         from expense e
         join project p        on e.project_id = p.project_id
@@ -85,6 +94,75 @@
     <select id="selectExpenseById" parameterType="Long" resultMap="ExpenseResult">
         <include refid="selectExpenseVo"/>
         where e.del_flag = '0' and e.expense_id = #{expenseId}
+    </select>
+
+    <!-- 分页列表：与 selectExpenseList 同筛选口径，offset/limit 由 Service 放入 params -->
+    <select id="selectExpensePage" parameterType="Expense" resultMap="ExpenseResult">
+        <include refid="selectExpenseVo"/>
+        <where>
+            e.del_flag = '0' and p.del_flag = '0'
+            <include refid="expenseFilters"/>
+            ${params.dataScope}
+        </where>
+        order by e.expense_date desc, e.expense_id desc
+        limit #{params.limit} offset #{params.offset}
+    </select>
+
+    <!-- researcher 分页列表（本人相关） -->
+    <select id="selectExpensePageForResearcher" parameterType="Expense" resultMap="ExpenseResult">
+        <include refid="selectExpenseVo"/>
+        <where>
+            e.del_flag = '0' and p.del_flag = '0'
+            <include refid="expenseFilters"/>
+            and (
+                p.leader_id = #{params.selfUserId}
+                or exists (
+                    select 1 from project_member m
+                     where m.project_id = p.project_id
+                       and m.user_id    = #{params.selfUserId}
+                       and m.del_flag   = '0'
+                )
+            )
+        </where>
+        order by e.expense_date desc, e.expense_id desc
+        limit #{params.limit} offset #{params.offset}
+    </select>
+
+    <!-- 汇总：与列表共用筛选与数据范围，一次查询返回条数与金额合计。
+         条数按筛选条件统计（含已作废历史），入账金额合计只算 NORMAL（已作废不计入实际支出）。 -->
+    <select id="selectExpenseSummary" parameterType="Expense" resultMap="ExpenseSummaryResult">
+        select count(1) as total_count,
+               coalesce(sum(case when e.status = 'NORMAL' then e.amount else 0 end), 0) as amount_total
+        from expense e
+        join project p        on e.project_id = p.project_id
+        left join sys_dept d  on p.dept_id    = d.dept_id
+        left join sys_user u  on p.leader_id  = u.user_id
+        <where>
+            e.del_flag = '0' and p.del_flag = '0'
+            <include refid="expenseFilters"/>
+            ${params.dataScope}
+        </where>
+    </select>
+
+    <!-- researcher 汇总（本人相关；入账金额合计同样只算 NORMAL） -->
+    <select id="selectExpenseSummaryForResearcher" parameterType="Expense" resultMap="ExpenseSummaryResult">
+        select count(1) as total_count,
+               coalesce(sum(case when e.status = 'NORMAL' then e.amount else 0 end), 0) as amount_total
+        from expense e
+        join project p on e.project_id = p.project_id
+        <where>
+            e.del_flag = '0' and p.del_flag = '0'
+            <include refid="expenseFilters"/>
+            and (
+                p.leader_id = #{params.selfUserId}
+                or exists (
+                    select 1 from project_member m
+                     where m.project_id = p.project_id
+                       and m.user_id    = #{params.selfUserId}
+                       and m.del_flag   = '0'
+                )
+            )
+        </where>
     </select>
 
     <!-- 按课题逻辑删除全部有效流水（删课题级联调用） -->

@@ -2,10 +2,14 @@ package com.ruoyi.biz.service.impl;
 
 import com.ruoyi.biz.domain.Alert;
 import com.ruoyi.biz.domain.BudgetSplit;
+import com.ruoyi.biz.domain.Contract;
 import com.ruoyi.biz.domain.Expense;
 import com.ruoyi.biz.domain.Project;
+import com.ruoyi.biz.domain.vo.ExpensePage;
+import com.ruoyi.biz.domain.vo.ExpenseSummary;
 import com.ruoyi.biz.mapper.AlertMapper;
 import com.ruoyi.biz.mapper.BudgetSplitMapper;
+import com.ruoyi.biz.mapper.ContractMapper;
 import com.ruoyi.biz.mapper.ExpenseMapper;
 import com.ruoyi.biz.service.IBudgetService;
 import com.ruoyi.biz.service.IExpenseService;
@@ -44,6 +48,10 @@ import java.util.Set;
 @Service
 @RequiredArgsConstructor
 public class ExpenseServiceImpl implements IExpenseService {
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private com.ruoyi.biz.service.BizFileAccessService protectedFiles;
+
 
     /** 课题状态（与字典 project_status 一致） */
     private static final String STATUS_ARCHIVED = "ARCHIVED";
@@ -63,8 +71,12 @@ public class ExpenseServiceImpl implements IExpenseService {
     /** 透支开关配置（默认 false） */
     private static final String CONFIG_ALLOW_OVERDRAFT = "biz.expense.allowOverdraft";
 
+    /** 对话费用查询每页上限（任务二：每页固定最多 20 条） */
+    private static final int CHAT_PAGE_SIZE_LIMIT = 20;
+
     private final ExpenseMapper expenseMapper;
     private final BudgetSplitMapper budgetSplitMapper;
+    private final ContractMapper contractMapper;
     private final AlertMapper alertMapper;
     private final IProjectService projectService;
     private final IBudgetService budgetService;
@@ -87,6 +99,35 @@ public class ExpenseServiceImpl implements IExpenseService {
             return expenseMapper.selectExpenseListForResearcher(query);
         }
         return expenseMapper.selectExpenseList(query);
+    }
+
+    @Override
+    public ExpensePage queryExpensePage(Expense query, int page, int pageSize) {
+        if (query == null) {
+            query = new Expense();
+        }
+        int safePage = Math.max(page, 1);
+        int safeSize = Math.min(Math.max(pageSize, 1), CHAT_PAGE_SIZE_LIMIT);
+        boolean researcher = isResearcher();
+        if (researcher) {
+            query.getParams().put("selfUserId", SecurityUtils.getUserId());
+        }
+
+        // 先按同一范围算跨页汇总，再取当前页明细（避免两处筛选口径漂移）
+        ExpenseSummary summary = researcher
+                ? expenseMapper.selectExpenseSummaryForResearcher(query)
+                : expenseMapper.selectExpenseSummary(query);
+        long total = summary == null || summary.getTotalCount() == null ? 0L : summary.getTotalCount();
+        BigDecimal amountTotal = summary == null || summary.getAmountTotal() == null
+                ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                : scale(summary.getAmountTotal());
+
+        query.getParams().put("offset", (safePage - 1) * safeSize);
+        query.getParams().put("limit", safeSize);
+        List<Expense> rows = researcher
+                ? expenseMapper.selectExpensePageForResearcher(query)
+                : expenseMapper.selectExpensePage(query);
+        return new ExpensePage(total, amountTotal, safePage, safeSize, rows == null ? List.of() : rows);
     }
 
     @Override
@@ -117,7 +158,9 @@ public class ExpenseServiceImpl implements IExpenseService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add')")
     public Expense insertExpense(Expense expense, String operName) {
+        if (expense != null) protectedFiles.checkAttachment(expense.getVoucherUrl());
         if (expense == null) {
             throw new ServiceException("参数为空");
         }
@@ -146,6 +189,17 @@ public class ExpenseServiceImpl implements IExpenseService {
         // step 4.5 记账支出不统计人工费（LABOR）
         if ("LABOR".equals(split.getCategory())) {
             throw new ServiceException("人工费不计入记账支出，请选择其他科目");
+        }
+
+        // step 4.6 V1.0.27：关联合同状态校验——必须为 ACTIVE（履行中）才可记账
+        if (expense.getContractId() != null) {
+            Contract contract = contractMapper.selectContractById(expense.getContractId());
+            if (contract == null) {
+                throw new ServiceException("关联合同不存在或无权访问");
+            }
+            if (!"ACTIVE".equals(contract.getStatus())) {
+                throw new ServiceException("该合同已不在履行中状态，不可记账");
+            }
         }
 
         // step 5. 预算不足校验：used + amount > budget 且 allowOverdraft=false → 拒绝
@@ -211,6 +265,59 @@ public class ExpenseServiceImpl implements IExpenseService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Expense updateExpense(Expense expense, String operName) {
+        if (expense != null) protectedFiles.checkAttachment(expense.getVoucherUrl());
+        return updateExpenseInternal(expense, operName, null);
+    }
+
+    /**
+     * 按原单版本改金额（对话改账）：先做可访问性、状态和版本预检，再复用金额变更逻辑。
+     * 内部方法会再次读取原单并复核 expectedVersion，防止两次读取之间被并发修改后按新版本覆盖。
+     */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add')")
+    public Expense updateExpenseAmount(Long expenseId, Integer expectedVersion, BigDecimal amount, String operName) {
+        if (expenseId == null) {
+            throw new ServiceException("expenseId 不能为空");
+        }
+        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new ServiceException("金额必须大于 0");
+        }
+        if (expectedVersion == null) {
+            throw new ServiceException("原单版本不能为空，请重新查询后再改账");
+        }
+        Expense db = expenseMapper.selectExpenseById(expenseId);
+        if (db == null) {
+            // 与无权访问同一提示，不暴露是否存在
+            throw new ServiceException("无权访问");
+        }
+        projectService.selectProjectById(db.getProjectId());
+        if (STATUS_VOID.equals(db.getStatus())) {
+            throw new ServiceException("已作废的流水不可改账");
+        }
+        if (!expectedVersion.equals(db.getVersion())) {
+            throw new ServiceException("流水已被他人修改，请重新查询后再改账");
+        }
+        BigDecimal newAmount = scale(amount);
+        if (newAmount.compareTo(scale(db.getAmount())) == 0) {
+            throw new ServiceException("新金额与原金额相同，无需修改");
+        }
+        Expense req = new Expense();
+        req.setExpenseId(db.getExpenseId());
+        req.setAmount(newAmount);
+        req.setCategory(db.getCategory());
+        req.setExpenseDate(db.getExpenseDate());
+        req.setTaxRate(db.getTaxRate());
+        req.setVoucherUrl(db.getVoucherUrl());
+        req.setDescription(db.getDescription());
+        return updateExpenseInternal(req, operName, expectedVersion);
+    }
+
+    /**
+     * 编辑记账主体：{@code expectedVersion} 非空时在读取原单后复核版本（改账入口使用），
+     * 为空时保持现有表单编辑行为不变。
+     */
+    private Expense updateExpenseInternal(Expense expense, String operName, Integer expectedVersion) {
         if (expense == null || expense.getExpenseId() == null) {
             throw new ServiceException("expenseId 不能为空");
         }
@@ -232,6 +339,10 @@ public class ExpenseServiceImpl implements IExpenseService {
         }
         if (STATUS_VOID.equals(db.getStatus())) {
             throw new ServiceException("已作废的流水不可编辑");
+        }
+        // 改账：预览后原单被修改（版本变化）则拒绝，不能按当前版本覆盖
+        if (expectedVersion != null && !expectedVersion.equals(db.getVersion())) {
+            throw new ServiceException("流水已被他人修改，请重新查询后再改账");
         }
         if ("LABOR".equals(db.getCategory())) {
             throw new ServiceException("人工费不计入记账支出，不可编辑");
