@@ -382,6 +382,21 @@ class ChatConfirmServiceTest {
     }
 
     @Test
+    void updateAmountDraft_canChangeCategoryAndShowsBothCategories() {
+        InMemoryRedisCache redis = new InMemoryRedisCache();
+        ChatConfirmService svc = service(redis, project(), null,
+                updateService(new ArrayList<>(), origin(1001L, "300.00", 3), null));
+
+        ConfirmCard card = svc.updateAmountDraft(USER_ID, USERNAME, 1001L,
+                new BigDecimal("380"), "EQUIPMENT").getCard();
+
+        assertEquals("EQUIPMENT", card.getParams().get("category"));
+        assertTrue(card.getSummary().contains("MATERIAL")
+                && card.getSummary().contains("EQUIPMENT")
+                && card.getSummary().contains("→"), card.getSummary());
+    }
+
+    @Test
     void updateAmountDraft_rejectsSameAmountAndVoidedOrigin() {
         InMemoryRedisCache redis = new InMemoryRedisCache();
         ChatConfirmService svc = service(redis, project(), null,
@@ -493,9 +508,71 @@ class ChatConfirmServiceTest {
 
         assertEquals("SUCCESS", first.get("status"));
         assertEquals(1001L, first.get("originExpenseId"), "结果带原流水编号");
+        assertEquals(PROJECT_ID, first.get("projectId"), "结果包含新流水所属课题");
+        assertEquals(first.get("projectId"), second.get("projectId"), "回放保留所属课题");
+        assertEquals(first.get("originExpenseId"), second.get("originExpenseId"), "回放保留原流水编号");
         assertEquals(first.get("expenseId"), second.get("expenseId"), "重复确认返回同一新流水编号");
         assertEquals(Boolean.TRUE, second.get("replayed"));
         assertEquals(1, written.size(), "只执行一次");
+    }
+
+    @Test
+    void voidPreviewAndReplayOnlyReturnBudgetOnce() {
+        InMemoryRedisCache redis = new InMemoryRedisCache();
+        var calls = new AtomicInteger();
+        IExpenseService expenses = (IExpenseService) Proxy.newProxyInstance(IExpenseService.class.getClassLoader(),
+                new Class<?>[]{IExpenseService.class}, (p, method, args) -> {
+                    if ("selectExpenseById".equals(method.getName())) return origin(1001L, "300.00", 3);
+                    if (!"voidExpense".equals(method.getName())) return defaultValue(method.getReturnType());
+                    assertEquals(List.of(1001L, 3, "重复登记", USERNAME), java.util.Arrays.asList(args));
+                    calls.incrementAndGet();
+                    return 1;
+                });
+        var permissions = new PermissionService() {
+            @Override
+            public boolean hasPermi(String permission) {
+                return "biz:expense:void".equals(permission);
+            }
+        };
+        ChatConfirmService svc = new ChatConfirmService(redis, OBJECT_MAPPER, projectService(project(), null),
+                expenses, permissions);
+        ConfirmCard first = svc.voidExpenseDraft(USER_ID, USERNAME, 1001L, "录入错误").getCard();
+        ConfirmCard current = svc.voidExpenseDraft(USER_ID, USERNAME, 1001L, " 重复登记 ").getCard();
+        assertTrue(current.getSummary().contains("1001"));
+        assertTrue(current.getSummary().contains("300.00"));
+        assertTrue(current.getSummary().contains("重复登记"));
+        assertEquals(0, calls.get());
+        assertEquals("INVALID", svc.execute(first.getConfirmId(), true, USER_ID, USERNAME).get("status"));
+        Map<String, Object> success = svc.execute(current.getConfirmId(), true, USER_ID, USERNAME);
+        assertEquals("SUCCESS", success.get("status"));
+        assertEquals(1001L, success.get("expenseId"));
+        Map<String, Object> replay = svc.execute(current.getConfirmId(), true, USER_ID, USERNAME);
+        assertEquals(Boolean.TRUE, replay.get("replayed"));
+        assertEquals("VOID_EXPENSE", replay.get("operation"));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void voidConfirmRequiresVoidPermissionEvenWithAddPermission() {
+        InMemoryRedisCache redis = new InMemoryRedisCache();
+        var calls = new AtomicInteger();
+        IExpenseService expenses = (IExpenseService) Proxy.newProxyInstance(IExpenseService.class.getClassLoader(),
+                new Class<?>[]{IExpenseService.class}, (p, method, args) -> {
+                    if ("selectExpenseById".equals(method.getName())) return origin(1001L, "300.00", 3);
+                    if ("voidExpense".equals(method.getName())) return calls.incrementAndGet();
+                    return defaultValue(method.getReturnType());
+                });
+        var permissions = new PermissionService() {
+            @Override
+            public boolean hasPermi(String permission) {
+                return "biz:expense:add".equals(permission);
+            }
+        };
+        ChatConfirmService svc = new ChatConfirmService(redis, OBJECT_MAPPER, projectService(project(), null),
+                expenses, permissions);
+        ConfirmCard card = svc.voidExpenseDraft(USER_ID, USERNAME, 1001L, "重复登记").getCard();
+        assertEquals("REJECTED", svc.execute(card.getConfirmId(), true, USER_ID, USERNAME).get("status"));
+        assertEquals(0, calls.get());
     }
 
     @Test

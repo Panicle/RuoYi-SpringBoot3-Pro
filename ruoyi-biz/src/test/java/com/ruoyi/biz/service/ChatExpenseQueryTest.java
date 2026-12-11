@@ -13,6 +13,7 @@ import com.ruoyi.framework.web.service.PermissionService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.ai.tool.method.MethodToolCallbackProvider;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 
@@ -244,6 +245,19 @@ class ChatExpenseQueryTest {
     // ========================================================
     //  改账工具（按流水编号改金额）
     // ========================================================
+
+    @Test
+    void modelReceivesCategoryInUpdateToolSchema() {
+        var callbacks = MethodToolCallbackProvider.builder().toolObjects(tools()).build().getToolCallbacks();
+        var updateTools = java.util.Arrays.stream(callbacks)
+                .filter(callback -> "updateExpenseAmount".equals(callback.getToolDefinition().name()))
+                .toList();
+        assertEquals(1, updateTools.size());
+        String schema = updateTools.get(0).getToolDefinition().inputSchema();
+        assertTrue(schema.contains("\"expenseId\""), schema);
+        assertTrue(schema.contains("\"amount\""), schema);
+        assertTrue(schema.contains("\"category\""), schema);
+    }
 
     @Test
     void updateAmountToolGeneratesPreviewCardWithoutWrite() {

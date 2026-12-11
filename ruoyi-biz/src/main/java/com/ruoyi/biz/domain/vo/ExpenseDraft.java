@@ -23,6 +23,7 @@ public class ExpenseDraft implements Serializable {
 
     /** 操作类型：按流水改金额 */
     public static final String OP_UPDATE_AMOUNT = "UPDATE_AMOUNT";
+    public static final String OP_VOID_EXPENSE = "VOID_EXPENSE";
 
     /** 草稿ID（同一会话内保持稳定；换课题时重置） */
     private String draftId;
@@ -35,6 +36,9 @@ public class ExpenseDraft implements Serializable {
 
     /** 操作类型：CREATE 新增 / UPDATE_AMOUNT 按流水改金额（旧 Redis 草稿为空时按 CREATE 处理） */
     private String operation;
+
+    /** 作废原因，仅用于作废草稿。 */
+    private String voidReason;
 
     /** 改账目标流水编号（UPDATE_AMOUNT 时保存） */
     private Long expenseId;
@@ -59,6 +63,9 @@ public class ExpenseDraft implements Serializable {
 
     /** 预算科目（字典值，如 MATERIAL） */
     private String category;
+
+    /** 改账时的原预算科目。 */
+    private String originCategory;
 
     /** 费用发生日期（yyyy-MM-dd，缺省为当前业务时区当天） */
     private String expenseDate;

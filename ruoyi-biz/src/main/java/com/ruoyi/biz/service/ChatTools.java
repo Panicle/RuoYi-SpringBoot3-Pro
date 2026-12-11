@@ -557,11 +557,20 @@ public class ChatTools {
             if (permissionService == null || !permissionService.hasPermi("biz:expense:add")) {
                 return "记账失败：当前账号没有记账权限";
             }
-            BigDecimal amt = parseAmount(amount);
-            if (amount != null && !amount.trim().isEmpty() && (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0)) {
-                return "记账失败：金额必须为大于 0 的数字";
+            String categoryCode = category == null || category.trim().isEmpty() ? null : resolveCategory(category);
+            if (category != null && !category.trim().isEmpty() && categoryCode == null) {
+                return "改账失败：预算科目不存在，请使用预算科目名称或编码";
             }
-            String categoryCode = resolveCategory(category);
+            boolean amountProvided = amount != null && !amount.trim().isEmpty();
+            BigDecimal amt = amountProvided ? parseAmount(amount) : null;
+            // 只改科目时，模型可能用 0 表示“金额保持不变”，按未传金额处理
+            if (amt != null && amt.compareTo(BigDecimal.ZERO) == 0 && categoryCode != null) {
+                amt = null;
+                amountProvided = false;
+            }
+            if (amountProvided && (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0)) {
+                return "改账失败：金额必须为大于 0 的数字";
+            }
             DraftResult result = chatConfirmService.updateDraft(SecurityUtils.getUserId(), SecurityUtils.getUsername(),
                     projectId, amt, categoryCode, expenseDate);
             ExpenseDraft draft = result.getDraft();
@@ -591,33 +600,39 @@ public class ChatTools {
         }
     }
 
-    /**
-     * 按流水编号改金额（写操作，需确认）：只更新改账草稿并生成确认卡，
-     * 用户确认后由费用服务在同一事务中作废原单、生成新单并更新预算。
-     */
-    @Tool(description = "按流水编号修改一笔费用的金额（改账草稿，需用户确认）：参数 expenseId=费用流水编号、"
-            + "amount=新金额（元）。只生成改账预览与确认卡，不会直接改账；确认后原单作废并生成一笔新流水。"
-            + "如需再改金额，请再次调用本工具，旧确认卡会失效。")
+    public String updateExpenseAmount(Long expenseId, String amount, ToolContext toolContext) {
+        return updateExpenseAmount(expenseId, amount, null, toolContext);
+    }
+
+    @Tool(description = "按流水编号修改一笔费用的金额或预算科目。expenseId 是流水编号；"
+            + "amount 和 category 至少提供一项。用户同时给出新金额和新科目时，必须同时传入两项。"
+            + "仅改科目时省略 amount，沿用原金额；仅改金额时省略 category，沿用原科目。"
+            + "先生成确认卡，不会直接改账。确认后原单作废并生成新流水；修改草稿须再次调用工具。")
     public String updateExpenseAmount(
             @ToolParam(required = false, description = "费用流水编号") Long expenseId,
             @ToolParam(required = false, description = "新金额（元，数字）") String amount,
+            @ToolParam(required = false, description = "新预算科目编码或中文名称") String category,
             ToolContext toolContext) {
         try {
             if (expenseId == null) {
                 return "还缺：流水编号，请先查询费用明细拿到要修改的流水编号";
             }
-            if (amount == null || amount.trim().isEmpty()) {
-                return "还缺：新金额，请告诉我要改成多少元";
+            if ((amount == null || amount.trim().isEmpty()) && (category == null || category.trim().isEmpty())) {
+                return "还缺：新金额或新预算科目，请告诉我要修改哪一项";
             }
             if (permissionService == null || !permissionService.hasPermi("biz:expense:add")) {
                 return "改账失败：当前账号没有记账权限";
             }
-            BigDecimal amt = parseAmount(amount);
-            if (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0) {
+            BigDecimal amt = amount == null || amount.trim().isEmpty() ? null : parseAmount(amount);
+            if (amount != null && !amount.trim().isEmpty() && (amt == null || amt.compareTo(BigDecimal.ZERO) <= 0)) {
                 return "改账失败：金额必须为大于 0 的数字";
             }
+            String categoryCode = category == null || category.trim().isEmpty() ? null : resolveCategory(category);
+            if (category != null && !category.trim().isEmpty() && categoryCode == null) {
+                return "改账失败：预算科目不存在，请使用预算科目名称或编码";
+            }
             DraftResult result = chatConfirmService.updateAmountDraft(SecurityUtils.getUserId(),
-                    SecurityUtils.getUsername(), expenseId, amt);
+                    SecurityUtils.getUsername(), expenseId, amt, categoryCode);
             ConfirmCard[] holder = readHolder(toolContext);
             if (holder != null) {
                 holder[0] = result.getCard();
@@ -627,9 +642,40 @@ public class ChatTools {
                 draftHolder[0] = result;
             }
             return "已生成改账确认卡片（版本 " + result.getCard().getRevision() + "）："
-                    + result.getCard().getSummary() + "。请用户点击确认；如需再改金额，请再次调用本工具，旧卡会失效。";
+                    + result.getCard().getSummary() + "。请用户点击确认；如需再改金额或科目，请再次调用本工具，旧卡会失效。";
         } catch (ServiceException e) {
             return "改账失败：" + e.getMessage();
+        }
+    }
+
+    @Tool(description = "申请作废一笔已有费用，必须提供明确的费用流水编号和用户给出的作废原因。"
+            + "只生成确认卡，确认后作废并保留原流水。修改作废原因时用原流水编号重新调用。")
+    public String voidExpense(
+            @ToolParam(required = false, description = "要作废的费用流水编号") Long expenseId,
+            @ToolParam(required = false, description = "用户给出的作废原因") String reason,
+            ToolContext toolContext) {
+        if (permissionService == null || !permissionService.hasPermi("biz:expense:void")) {
+            return "作废失败：当前账号没有费用作废权限";
+        }
+        if (expenseId == null || reason == null || reason.isBlank()) {
+            return "请提供要作废的流水编号和作废原因";
+        }
+        try {
+            DraftResult result = chatConfirmService.voidExpenseDraft(SecurityUtils.getUserId(),
+                    SecurityUtils.getUsername(), expenseId, reason);
+            ConfirmCard[] holder = readHolder(toolContext);
+            if (holder != null) {
+                holder[0] = result.getCard();
+            }
+            DraftResult[] draftHolder = readDraftHolder(toolContext);
+            if (draftHolder != null) {
+                draftHolder[0] = result;
+            }
+            return result.getCard().getSummary() + " 请用户查看确认卡并确认。";
+        } catch (ServiceException e) {
+            return "作废失败：" + e.getMessage();
+        } catch (org.springframework.security.access.AccessDeniedException e) {
+            return "作废失败：当前账号没有费用作废权限";
         }
     }
 

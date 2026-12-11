@@ -48,6 +48,7 @@
 
     <!-- 列表公共筛选（projectId / category / status / 费用日期区间） -->
     <sql id="expenseFilters">
+        <if test="expenseId != null"> and e.expense_id = #{expenseId} </if>
         <if test="projectId != null"> and e.project_id = #{projectId} </if>
         <if test="category != null and category != ''"> and e.category = #{category} </if>
         <if test="status != null and status != ''"> and e.status = #{status} </if>

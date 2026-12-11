@@ -168,6 +168,42 @@ class ExpenseAuthorizationTest {
         assertEquals(1, ledger.recalc, "重算课题汇总");
     }
 
+    @Test void updateAmountAndCategoryMovesBudgetBetweenSplits() {
+        Ledger ledger = new Ledger();
+        ledger.newSplit.setCategory("EQUIPMENT");
+        ledger.newSplit.setSplitId(11L);
+        ledger.newSplit.setBudgetAmount(new BigDecimal("80000.00"));
+        ledger.newSplit.setUsedAmount(new BigDecimal("100.00"));
+        ledger.newSplit.setBalance(new BigDecimal("79900.00"));
+        ExpenseServiceImpl service = ledgerService(ledger, projectService(project(), null));
+
+        Expense saved = service.updateExpenseAmount(1001L, 3, new BigDecimal("380"), "EQUIPMENT", "test");
+
+        assertEquals(2002L, saved.getExpenseId());
+        assertEquals("VOID", ledger.expense.getStatus());
+        assertEquals(new BigDecimal("0.00"), ledger.split.getUsedAmount(), "原科目回冲 300");
+        assertEquals(new BigDecimal("100000.00"), ledger.split.getBalance());
+        assertEquals(new BigDecimal("480.00"), ledger.newSplit.getUsedAmount(), "新科目扣减 380");
+        assertEquals(new BigDecimal("79520.00"), ledger.newSplit.getBalance());
+        assertEquals("EQUIPMENT", ledger.inserted.get(0).getCategory());
+        assertEquals(2, ledger.splitUpdates.size());
+    }
+
+    @Test void updateAmountAndCategoryBudgetShortfallWritesNothing() {
+        Ledger ledger = new Ledger();
+        ledger.newSplit.setCategory("EQUIPMENT");
+        ledger.newSplit.setBudgetAmount(new BigDecimal("300.00"));
+        ledger.newSplit.setUsedAmount(new BigDecimal("100.00"));
+        ledger.newSplit.setBalance(new BigDecimal("200.00"));
+        ExpenseServiceImpl service = ledgerService(ledger, projectService(project(), null));
+
+        assertThrows(ServiceException.class,
+                () -> service.updateExpenseAmount(1001L, 3, new BigDecimal("380"), "EQUIPMENT", "test"));
+        assertEquals("NORMAL", ledger.expense.getStatus());
+        assertTrue(ledger.inserted.isEmpty());
+        assertTrue(ledger.splitUpdates.isEmpty());
+    }
+
     @Test void updateAmountBudgetShortfallWritesNothing() {
         Ledger ledger = new Ledger();
         ledger.split.setUsedAmount(new BigDecimal("1000.00"));
@@ -195,6 +231,37 @@ class ExpenseAuthorizationTest {
         assertTrue(ledger.splitUpdates.isEmpty(), "作废乐观锁失败不改预算");
     }
 
+    @Test void voidPreservesHistoryAndReturnsBudgetOnce() {
+        Ledger ledger = new Ledger();
+        ExpenseServiceImpl service = ledgerService(ledger, projectService(project(), null));
+
+        assertEquals(1, service.voidExpense(1001L, 3, "重复登记", "test"));
+        assertEquals("VOID", ledger.rows.get(1001L).getStatus());
+        assertEquals(new BigDecimal("300.00"), ledger.rows.get(1001L).getAmount());
+        assertEquals("重复登记", ledger.updates.get(0).getRemark());
+        assertTrue(ledger.inserted.isEmpty());
+        assertEquals(new BigDecimal("0.00"), ledger.split.getUsedAmount());
+        assertEquals(new BigDecimal("100000.00"), ledger.split.getBalance());
+        assertThrows(ServiceException.class, () -> service.voidExpense(1001L, 3, "重复登记", "test"));
+        assertEquals(1, ledger.splitUpdates.size());
+        assertEquals(1, ledger.recalc);
+    }
+
+    @Test void voidRejectsStaleVersionOrMissingScopeBeforeWriting() {
+        Ledger stale = new Ledger();
+        ExpenseServiceImpl service = ledgerService(stale, projectService(project(), null));
+        assertThrows(ServiceException.class, () -> service.voidExpense(1001L, 2, "重复登记", "test"));
+        assertTrue(stale.updates.isEmpty());
+        assertTrue(stale.splitUpdates.isEmpty());
+
+        Ledger denied = new Ledger();
+        ExpenseServiceImpl deniedService = ledgerService(denied,
+                projectService(project(), new ServiceException("无权访问")));
+        assertThrows(ServiceException.class, () -> deniedService.voidExpense(1001L, 3, "重复登记", "test"));
+        assertTrue(denied.updates.isEmpty());
+        assertTrue(denied.splitUpdates.isEmpty());
+    }
+
     // ========================================================
     //  改账测试替身
     // ========================================================
@@ -203,6 +270,7 @@ class ExpenseAuthorizationTest {
     static class Ledger {
         final Expense expense = new Expense();
         final BudgetSplit split = new BudgetSplit();
+        final BudgetSplit newSplit = new BudgetSplit();
         final Map<Long, Expense> rows = new HashMap<>();
         final List<Expense> updates = new ArrayList<>();
         final List<Expense> inserted = new ArrayList<>();
@@ -287,12 +355,13 @@ class ExpenseAuthorizationTest {
         BudgetSplitMapper splitMapper = (BudgetSplitMapper) Proxy.newProxyInstance(
                 BudgetSplitMapper.class.getClassLoader(), new Class<?>[]{BudgetSplitMapper.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "selectByProjectAndCategory" -> ledger.split;
+                    case "selectByProjectAndCategory" -> "EQUIPMENT".equals(args[1]) ? ledger.newSplit : ledger.split;
                     case "updateById" -> {
                         BudgetSplit update = (BudgetSplit) args[0];
                         ledger.splitUpdates.add(update);
-                        ledger.split.setUsedAmount(update.getUsedAmount());
-                        ledger.split.setBalance(update.getBalance());
+                        BudgetSplit target = Long.valueOf(11L).equals(update.getSplitId()) ? ledger.newSplit : ledger.split;
+                        target.setUsedAmount(update.getUsedAmount());
+                        target.setBalance(update.getBalance());
                         yield 1;
                     }
                     case "toString" -> "splitMapper";

@@ -277,6 +277,14 @@ public class ExpenseServiceImpl implements IExpenseService {
     @Transactional(rollbackFor = Exception.class)
     @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add')")
     public Expense updateExpenseAmount(Long expenseId, Integer expectedVersion, BigDecimal amount, String operName) {
+        return updateExpenseAmount(expenseId, expectedVersion, amount, null, operName);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add')")
+    public Expense updateExpenseAmount(Long expenseId, Integer expectedVersion, BigDecimal amount,
+                                       String category, String operName) {
         if (expenseId == null) {
             throw new ServiceException("expenseId 不能为空");
         }
@@ -299,13 +307,14 @@ public class ExpenseServiceImpl implements IExpenseService {
             throw new ServiceException("流水已被他人修改，请重新查询后再改账");
         }
         BigDecimal newAmount = scale(amount);
-        if (newAmount.compareTo(scale(db.getAmount())) == 0) {
-            throw new ServiceException("新金额与原金额相同，无需修改");
+        String targetCategory = StringUtils.isEmpty(category) ? db.getCategory() : category.trim();
+        if (newAmount.compareTo(scale(db.getAmount())) == 0 && targetCategory.equals(db.getCategory())) {
+            throw new ServiceException("新金额与原金额相同且科目未变化，无需修改");
         }
         Expense req = new Expense();
         req.setExpenseId(db.getExpenseId());
         req.setAmount(newAmount);
-        req.setCategory(db.getCategory());
+        req.setCategory(targetCategory);
         req.setExpenseDate(db.getExpenseDate());
         req.setTaxRate(db.getTaxRate());
         req.setVoucherUrl(db.getVoucherUrl());
@@ -497,9 +506,11 @@ public class ExpenseServiceImpl implements IExpenseService {
         }
         // scoped 闸门（与详情同源，无权访问抛"无权访问"）
         Project project = projectService.selectProjectById(db.getProjectId());
-        // status 必须 NORMAL（已 VOID 再作废拒绝）
-        if (STATUS_VOID.equals(db.getStatus())) {
-            throw new ServiceException("该流水已作废，不可重复作废");
+        if (!STATUS_NORMAL.equals(db.getStatus())) {
+            throw new ServiceException("只有正常流水可以作废");
+        }
+        if (version != null && !version.equals(db.getVersion())) {
+            throw new ServiceException("经费流水已被他人修改，请重试");
         }
         // 定位 split（按 (projectId, category) 反查；splitId 是历史绑定，split 必然存在）
         BudgetSplit split = budgetSplitMapper.selectByProjectAndCategory(db.getProjectId(), db.getCategory());

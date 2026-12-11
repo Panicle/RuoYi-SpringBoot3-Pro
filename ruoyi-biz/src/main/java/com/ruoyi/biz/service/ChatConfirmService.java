@@ -152,9 +152,6 @@ public class ChatConfirmService {
         if (projectId == null) {
             throw new ServiceException("课题不能为空");
         }
-        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
-            throw new ServiceException("金额必须大于 0");
-        }
         if (StringUtils.isEmpty(category)) {
             throw new ServiceException("预算科目不能为空");
         }
@@ -187,13 +184,18 @@ public class ChatConfirmService {
      */
     @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add')")
     public DraftResult updateAmountDraft(Long userId, String username, Long expenseId, BigDecimal amount) {
+        return updateAmountDraft(userId, username, expenseId, amount, null);
+    }
+
+    public DraftResult updateAmountDraft(Long userId, String username, Long expenseId, BigDecimal amount,
+                                         String category) {
         if (userId == null) {
             throw new ServiceException("用户不能为空");
         }
         if (expenseId == null) {
             throw new ServiceException("流水编号不能为空");
         }
-        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
+        if (amount != null && amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new ServiceException("金额必须大于 0");
         }
         // 受限读入口：不存在与无权访问同一提示，所属课题走数据范围闸门
@@ -204,16 +206,51 @@ public class ChatConfirmService {
         if ("VOID".equals(origin.getStatus())) {
             throw new ServiceException("已作废的流水不可改账");
         }
-        BigDecimal newAmount = amount.setScale(2, java.math.RoundingMode.HALF_UP);
         BigDecimal originAmount = (origin.getAmount() == null ? BigDecimal.ZERO : origin.getAmount())
                 .setScale(2, java.math.RoundingMode.HALF_UP);
-        if (newAmount.compareTo(originAmount) == 0) {
+        BigDecimal newAmount = amount == null ? originAmount : amount.setScale(2, java.math.RoundingMode.HALF_UP);
+        if (newAmount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new ServiceException("金额必须大于 0");
+        }
+        String targetCategory = StringUtils.isEmpty(category) ? origin.getCategory() : category.trim();
+        if (newAmount.compareTo(originAmount) == 0 && targetCategory.equals(origin.getCategory())) {
             throw new ServiceException("新金额与原金额相同，无需修改");
         }
         if (origin.getVersion() == null) {
             throw new ServiceException("原单版本缺失，请重新查询后再改账");
         }
+        if (StringUtils.isEmpty(targetCategory)) {
+            throw new ServiceException("预算科目不能为空");
+        }
+        return saveExistingExpenseDraft(userId, username, origin, newAmount, targetCategory,
+                ExpenseDraft.OP_UPDATE_AMOUNT, null);
+    }
 
+    @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:void')")
+    public DraftResult voidExpenseDraft(Long userId, String username, Long expenseId, String reason) {
+        if (userId == null || expenseId == null || expenseId <= 0) {
+            throw new ServiceException("请提供有效的流水编号");
+        }
+        String remark = reason == null ? "" : reason.strip();
+        if (remark.isBlank() || remark.length() > 500) {
+            throw new ServiceException("作废原因须为 1 到 500 字符");
+        }
+        Expense origin = expenseService.selectExpenseById(expenseId);
+        if (origin == null) {
+            throw new ServiceException("无权访问");
+        }
+        if (!"NORMAL".equals(origin.getStatus())) {
+            throw new ServiceException("只有正常流水可以作废");
+        }
+        if (origin.getVersion() == null || origin.getAmount() == null) {
+            throw new ServiceException("流水信息不完整，请重新查询");
+        }
+        return saveExistingExpenseDraft(userId, username, origin, origin.getAmount(), origin.getCategory(),
+                ExpenseDraft.OP_VOID_EXPENSE, remark);
+    }
+
+    private DraftResult saveExistingExpenseDraft(Long userId, String username, Expense origin, BigDecimal amount,
+                                                  String category, String operation, String voidReason) {
         String key = draftKey(userId);
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
             String currentJson = redisCache.getCacheObject(key);
@@ -223,15 +260,18 @@ public class ChatConfirmService {
                     ? current.getDraftId() : newId());
             next.setRevision((current == null || current.getRevision() == null ? 0 : current.getRevision()) + 1);
             next.setUserId(userId);
-            next.setOperation(ExpenseDraft.OP_UPDATE_AMOUNT);
-            next.setExpenseId(expenseId);
+            next.setOperation(operation);
+            next.setVoidReason(voidReason);
+            next.setExpenseId(origin.getExpenseId());
             next.setExpectedVersion(origin.getVersion());
-            next.setOriginAmount(originAmount.toPlainString());
+            next.setOriginAmount((origin.getAmount() == null ? BigDecimal.ZERO : origin.getAmount())
+                    .setScale(2, RoundingMode.HALF_UP).toPlainString());
             next.setProjectId(origin.getProjectId());
             next.setProjectNo(origin.getProjectNo());
             next.setProjectName(origin.getProjectName());
-            next.setAmount(newAmount.toPlainString());
-            next.setCategory(origin.getCategory());
+            next.setAmount(amount.setScale(2, RoundingMode.HALF_UP).toPlainString());
+            next.setOriginCategory(origin.getCategory());
+            next.setCategory(category);
             next.setExpenseDate(origin.getExpenseDate() == null ? null
                     : new java.text.SimpleDateFormat("yyyy-MM-dd").format(origin.getExpenseDate()));
             long now = System.currentTimeMillis();
@@ -267,7 +307,7 @@ public class ChatConfirmService {
      * EXPIRED（卡片过期）/ INVALID（卡片不存在或已失效）/ REJECTED（无权确认）/
      * PROCESSING（处理中，结果未知）/ UNKNOWN（结果未知，请先查费用流水）。</p>
      */
-    @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add')")
+    @org.springframework.security.access.prepost.PreAuthorize("@ss.hasPermi('biz:expense:add') || @ss.hasPermi('biz:expense:void')")
     public Map<String, Object> execute(String confirmId, Boolean approved, Long userId, String username) {
         if (StringUtils.isEmpty(confirmId) || userId == null) {
             return result("INVALID", false, "确认卡片不存在或已过期", null);
@@ -275,7 +315,8 @@ public class ChatConfirmService {
         // 1. 已有结果：重复点击或响应丢失后再次询问，直接回放结果，不再写库
         Map<String, Object> replay = readResult(userId, confirmId);
         if (replay != null) {
-            return replay;
+            return canConfirm((String) replay.get("operation")) ? replay
+                    : result("REJECTED", false, "无权确认此操作", null);
         }
 
         // 2. 读取当前草稿状态并校验卡片
@@ -303,40 +344,33 @@ public class ChatConfirmService {
 
         if (!Boolean.TRUE.equals(approved)) {
             Map<String, Object> cancelled = result("CANCELLED", false, "已取消该操作", null);
+            cancelled.put("operation", draft.operationOrDefault());
             storeResult(userId, confirmId, cancelled);
             return cancelled;
         }
 
-        // 按操作类型分派；改账在领取后复查写权限（入口 @PreAuthorize 之外再核一次）
-        boolean updateAmount = ExpenseDraft.OP_UPDATE_AMOUNT.equals(draft.operationOrDefault());
-        if (updateAmount && (permissionService == null || !permissionService.hasPermi("biz:expense:add"))) {
-            return result("REJECTED", false, "无权改账", null);
+        String operation = draft.operationOrDefault();
+        if (!canConfirm(operation)) {
+            return result("REJECTED", false, "无权确认此操作", null);
         }
 
         // 4. 处理中标记：重复点击或响应丢失时提示先查流水，不自动重做
         redisCache.setCacheObject(claimKey(userId, confirmId), String.valueOf(System.currentTimeMillis()),
                 (int) CLAIM_TTL_SECONDS, TimeUnit.SECONDS);
         try {
-            Expense saved = updateAmount
-                    ? expenseService.updateExpenseAmount(draft.getExpenseId(), draft.getExpectedVersion(),
-                            new BigDecimal(draft.getAmount()), username)
-                    : executeCreateExpense(draft, username);
-            Map<String, Object> success = result("SUCCESS", true, updateAmount ? "改账成功" : "记账成功",
-                    saved.getExpenseId());
-            if (updateAmount) {
-                success.put("originExpenseId", draft.getExpenseId());
-            }
+            Map<String, Object> success = executeExpense(draft, username);
             redisCache.deleteObject(claimKey(userId, confirmId));
             storeResult(userId, confirmId, success);
             return success;
         } catch (org.springframework.security.access.AccessDeniedException e) {
             // 权限撤回：拒绝执行，不写入
             redisCache.deleteObject(claimKey(userId, confirmId));
-            return result("REJECTED", false, "无权改账", null);
+            return result("REJECTED", false, "无权确认此操作", null);
         } catch (ServiceException e) {
             // 明确失败（预算不足/课题状态/权限）：按 D8 语义丢弃，不重试
             redisCache.deleteObject(claimKey(userId, confirmId));
             Map<String, Object> failed = result("FAILED", false, e.getMessage(), null);
+            failed.put("operation", operation);
             storeResult(userId, confirmId, failed);
             return failed;
         } catch (Exception e) {
@@ -349,6 +383,43 @@ public class ChatConfirmService {
     // ========================================================
     //  私有工具
     // ========================================================
+
+    private boolean canConfirm(String operation) {
+        String permission = ExpenseDraft.OP_VOID_EXPENSE.equals(operation) ? "biz:expense:void" : "biz:expense:add";
+        return permissionService != null && permissionService.hasPermi(permission);
+    }
+
+    private Map<String, Object> executeExpense(ExpenseDraft draft, String username) {
+        String operation = draft.operationOrDefault();
+        Map<String, Object> success;
+        switch (operation) {
+            case ExpenseDraft.OP_VOID_EXPENSE -> {
+                if (draft.getExpectedVersion() == null) {
+                    throw new ServiceException("原单版本缺失，请重新发起作废");
+                }
+                int updated = expenseService.voidExpense(draft.getExpenseId(), draft.getExpectedVersion(),
+                        draft.getVoidReason(), username);
+                if (updated != 1) {
+                    throw new ServiceException("作废未完成，请重新查询流水");
+                }
+                success = result("SUCCESS", true, "作废成功", draft.getExpenseId());
+            }
+            case ExpenseDraft.OP_UPDATE_AMOUNT -> {
+                Expense saved = expenseService.updateExpenseAmount(draft.getExpenseId(), draft.getExpectedVersion(),
+                        new BigDecimal(draft.getAmount()), draft.getCategory(), username);
+                success = result("SUCCESS", true, "改账成功", saved.getExpenseId());
+                success.put("originExpenseId", draft.getExpenseId());
+            }
+            case ExpenseDraft.OP_CREATE -> {
+                Expense saved = executeCreateExpense(draft, username);
+                success = result("SUCCESS", true, "记账成功", saved.getExpenseId());
+            }
+            default -> throw new ServiceException("确认操作无效");
+        }
+        success.put("operation", operation);
+        success.put("projectId", draft.getProjectId());
+        return success;
+    }
 
     /** approved=true 时的真实记账（金额/科目/日期均取草稿快照，确认卡不可篡改） */
     private Expense executeCreateExpense(ExpenseDraft draft, String username) {
@@ -365,6 +436,7 @@ public class ChatConfirmService {
     private ExpenseDraft merge(ExpenseDraft current, Long userId, Project project, BigDecimal amount,
                               String category, String expenseDate) {
         boolean newDraft = current == null
+                || ExpenseDraft.OP_VOID_EXPENSE.equals(current.operationOrDefault())
                 || (project != null && !project.getProjectId().equals(current.getProjectId()));
         ExpenseDraft next = new ExpenseDraft();
         next.setUserId(userId);
@@ -421,29 +493,39 @@ public class ChatConfirmService {
 
     private ConfirmCard toCard(ExpenseDraft draft, String username) {
         boolean updateAmount = ExpenseDraft.OP_UPDATE_AMOUNT.equals(draft.operationOrDefault());
+        boolean voidExpense = ExpenseDraft.OP_VOID_EXPENSE.equals(draft.operationOrDefault());
         Map<String, Object> params = new HashMap<>();
         params.put("amount", draft.getAmount());
         params.put("category", draft.getCategory());
-        params.put("expenseDate", draft.getExpenseDate());
         if (updateAmount) {
-            params.put("operation", ExpenseDraft.OP_UPDATE_AMOUNT);
+            params.put("originCategory", draft.getOriginCategory());
+        }
+        params.put("expenseDate", draft.getExpenseDate());
+        params.put("operation", draft.operationOrDefault());
+        params.put("projectId", draft.getProjectId());
+        if (updateAmount || voidExpense) {
             params.put("expenseId", draft.getExpenseId());
             params.put("originAmount", draft.getOriginAmount());
-        } else {
-            params.put("operation", ExpenseDraft.OP_CREATE);
-            params.put("projectId", draft.getProjectId());
         }
 
         ConfirmCard card = new ConfirmCard();
         card.setConfirmId(draft.getCardId());
-        card.setTool(updateAmount ? "update_expense_amount" : "create_expense");
-        card.setSummary(updateAmount
+        card.setTool(voidExpense ? "void_expense" : updateAmount ? "update_expense_amount" : "create_expense");
+        boolean categoryChanged = updateAmount
+                && !safe(draft.getOriginCategory()).equals(safe(draft.getCategory()));
+        String originCategory = categoryLabel(draft.getOriginCategory());
+        String targetCategory = categoryLabel(draft.getCategory());
+        card.setSummary(voidExpense
+                ? "作废流水 " + draft.getExpenseId() + "，金额 " + draft.getAmount() + " 元（科目："
+                        + targetCategory + "）。作废原因：" + draft.getVoidReason()
+                        + "。确认后回冲预算并保留原流水。"
+                : updateAmount
                 ? "流水 " + draft.getExpenseId() + "：" + safe(draft.getOriginAmount()) + " 元改为 "
                         + draft.getAmount() + " 元；确认后原单作废并生成一笔新流水（课题["
                         + safe(draft.getProjectNo()) + " " + safe(draft.getProjectName()) + "]，科目："
-                        + safe(draft.getCategory()) + "）"
+                        + (categoryChanged ? originCategory + " → " + targetCategory : targetCategory) + "）"
                 : "为课题[" + safe(draft.getProjectNo()) + " " + safe(draft.getProjectName())
-                        + "]记账 " + draft.getAmount() + " 元（科目：" + safe(draft.getCategory())
+                        + "]记账 " + draft.getAmount() + " 元（科目：" + targetCategory
                         + "，日期：" + safe(draft.getExpenseDate()) + "）");
         card.setParams(params);
         card.setExpireAt(new Date(draft.getCardExpiresAt()));
@@ -451,6 +533,19 @@ public class ChatConfirmService {
         card.setDraftId(draft.getDraftId());
         card.setRevision(draft.getRevision());
         return card;
+    }
+
+    /** 预算科目编码转中文名称；字典缓存不可用时回退编码 */
+    private static String categoryLabel(String code) {
+        if (StringUtils.isEmpty(code)) {
+            return "";
+        }
+        try {
+            String label = com.ruoyi.common.utils.DictUtils.getDictLabel("budget_category", code);
+            return StringUtils.isEmpty(label) ? code : label;
+        } catch (RuntimeException ignored) {
+            return code;
+        }
     }
 
     private ExpenseDraft readDraft(String json) {
@@ -482,6 +577,15 @@ public class ChatConfirmService {
             StoredResult stored = objectMapper.readValue(json, StoredResult.class);
             Map<String, Object> replay = result(stored.getStatus(), stored.isExecuted(), stored.getMessage(),
                     stored.getExpenseId());
+            if (stored.getProjectId() != null) {
+                replay.put("projectId", stored.getProjectId());
+            }
+            if (stored.getOriginExpenseId() != null) {
+                replay.put("originExpenseId", stored.getOriginExpenseId());
+            }
+            if (stored.getOperation() != null) {
+                replay.put("operation", stored.getOperation());
+            }
             // 回放标记：前端据此区分「新写入」与「重复点击/响应丢失后的结果核实」
             replay.put("replayed", Boolean.TRUE);
             return replay;
@@ -497,6 +601,9 @@ public class ChatConfirmService {
         stored.setExecuted(Boolean.TRUE.equals(value.get("executed")));
         stored.setMessage(String.valueOf(value.get("message")));
         stored.setExpenseId(value.get("expenseId") == null ? null : ((Number) value.get("expenseId")).longValue());
+        stored.setProjectId((Long) value.get("projectId"));
+        stored.setOriginExpenseId((Long) value.get("originExpenseId"));
+        stored.setOperation((String) value.get("operation"));
         try {
             redisCache.setCacheObject(resultKey(userId, confirmId), objectMapper.writeValueAsString(stored),
                     (int) TimeUnit.MINUTES.toSeconds(RESULT_TTL_MINUTES), TimeUnit.SECONDS);
@@ -573,5 +680,8 @@ public class ChatConfirmService {
         private boolean executed;
         private String message;
         private Long expenseId;
+        private Long projectId;
+        private Long originExpenseId;
+        private String operation;
     }
 }

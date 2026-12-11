@@ -73,6 +73,10 @@ public interface IExpenseService {
      */
     Expense updateExpenseAmount(Long expenseId, Integer expectedVersion, BigDecimal amount, String operName);
 
+    /** 按原单版本同时修改金额和预算科目。 */
+    Expense updateExpenseAmount(Long expenseId, Integer expectedVersion, BigDecimal amount,
+                                String category, String operName);
+
     /**
      * 作废（§4.2）：原单 status 必须为 NORMAL；status→VOID；同事务回冲 used_amount/balance（乐观锁）、
      * 重算课题汇总、重跑阈值检查（余额回升不删除已有 alert，留阶段9 收敛）
